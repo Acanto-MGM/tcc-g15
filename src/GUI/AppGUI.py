@@ -77,13 +77,30 @@ class ThermalMode(Enum):
     Balanced = 'Balanced'
     G_Mode = 'G_Mode'
     Custom = 'Custom'
-    
+
+# Fan curve used by the automatic mode (Custom mode only).
+# Linear interpolation from FAN_CURVE_SPEED_MIN at FAN_CURVE_TEMP_LOW
+# to FAN_CURVE_SPEED_MAX at FAN_CURVE_TEMP_HIGH.
+FAN_CURVE_TEMP_LOW = 50     # °C
+FAN_CURVE_TEMP_HIGH = 85    # °C
+FAN_CURVE_SPEED_MIN = 35    # %
+FAN_CURVE_SPEED_MAX = 100   # %
+FAN_CURVE_UPDATE_INTERVAL_SEC = 5   # Min seconds between WMI fan writes
+FAN_CURVE_MIN_SPEED_DELTA = 5       # Min speed change (%) to trigger a write
+
+def fanCurveSpeed(temp: int) -> int:
+    if temp <= FAN_CURVE_TEMP_LOW: return FAN_CURVE_SPEED_MIN
+    if temp >= FAN_CURVE_TEMP_HIGH: return FAN_CURVE_SPEED_MAX
+    span = FAN_CURVE_TEMP_HIGH - FAN_CURVE_TEMP_LOW
+    return round(FAN_CURVE_SPEED_MIN + (temp - FAN_CURVE_TEMP_LOW) * (FAN_CURVE_SPEED_MAX - FAN_CURVE_SPEED_MIN) / span)
+
 class SettingsKey(Enum):
     Mode = "app/mode"
     CPUFanSpeed = "app/fan/cpu/speed"
     CPUThresholdTemp = "app/fan/cpu/threshold_temp"
     GPUFanSpeed = "app/fan/gpu/speed"
     GPUThresholdTemp = "app/fan/gpu/threshold_temp"
+    AutoFanCurveFlag = "app/fan/auto_curve"
     FailSafeIsOnFlag = "app/failsafe_is_on_flag"
     MinimizeOnCloseFlag = "app/minimize_on_close_flag"
 
@@ -100,7 +117,7 @@ class TCC_GUI(QtWidgets.QWidget):
     FAILSAFE_TRIGGER_DELAY_SEC = 8
     FAILSAFE_RESET_AFTER_TEMP_IS_OK_FOR_SEC = 60
     APP_NAME = "Thermal Control Center for Dell G15"
-    APP_VERSION = "1.6.6"
+    APP_VERSION = "1.6.7"
     APP_DESCRIPTION = "This app is an open-source replacement for Alienware Control Center "
     APP_URL = "github.com/AlexIII/tcc-g15"
 
@@ -113,6 +130,9 @@ class TCC_GUI(QtWidgets.QWidget):
     _failsafeTempIsHighStartTs: Optional[int] = None    # Time when the temp first registered to be high (without going lower than the threshold)
     _failsafeTrippedPrevModeStr: Optional[str] = None   # Mode (Custom, Balanced) before fail-safe tripped, as a string
     _failsafeOn = True
+    _autoFanCurveOn = False
+    _autoFanSpeed: Optional[int] = None                 # Last fan speed (%) applied by the curve
+    _autoFanLastUpdateTs = 0.0                          # Last time the curve wrote to WMI
     _prevSavedSettingsValues: list = []
 
     _gModeKeySignal = QtCore.Signal()
@@ -270,6 +290,30 @@ class TCC_GUI(QtWidgets.QWidget):
         failsafeBox.addWidget(self._limitTempCPU)
         failsafeBox.addWidget(failsafeIndicator)
 
+        # Automatic fan curve (Custom mode)
+        self._autoFanLabel = QtWidgets.QLabel("")
+        self._autoFanCB = QtWidgets.QCheckBox("Auto fan curve")
+        self._autoFanCB.setToolTip(
+            f"Custom mode: control fans from temperature "
+            f"({FAN_CURVE_SPEED_MIN}% at {FAN_CURVE_TEMP_LOW}°C up to {FAN_CURVE_SPEED_MAX}% at {FAN_CURVE_TEMP_HIGH}°C). "
+            f"Manual fan sliders are disabled while this is on.")
+        def onAutoFanCB():
+            self._autoFanCurveOn = self._autoFanCB.isChecked()
+            self._autoFanSpeed = None
+            self._autoFanLabel.setText("")
+            self._updateSpeedSlidersState()
+            if self._autoFanCurveOn:
+                self._applyFanCurve(self._thermalGPU.getTemp(), self._thermalCPU.getTemp(), force=True)
+            else:
+                self._updateFanSpeed()
+        self._autoFanCB.toggled.connect(onAutoFanCB)
+        self._autoFanCB.setChecked(self._autoFanCurveOn)
+
+        autoFanBox = QtWidgets.QHBoxLayout()
+        autoFanBox.addWidget(self._autoFanCB)
+        autoFanBox.addWidget(self._autoFanLabel)
+        autoFanBox.addWidget(QtWidgets.QWidget(), alignment= QtCore.Qt.AlignRight)
+
         modeBox = QtWidgets.QHBoxLayout()
         modeBox.addWidget(self._modeSwitch, alignment= QtCore.Qt.AlignLeft)
         modeBox.addWidget(QtWidgets.QWidget(), alignment= QtCore.Qt.AlignRight) # Insert dummy Widget in order to move the following 'failsafeBox' to the right side
@@ -278,6 +322,7 @@ class TCC_GUI(QtWidgets.QWidget):
         mainLayout = QtWidgets.QVBoxLayout(self)
         mainLayout.addLayout(lTherm)
         mainLayout.addLayout(modeBox)
+        mainLayout.addLayout(autoFanBox)
         mainLayout.setAlignment(QtCore.Qt.AlignTop)
         mainLayout.setContentsMargins(10, 0, 10, 0)
 
@@ -285,26 +330,21 @@ class TCC_GUI(QtWidgets.QWidget):
         self.gModeHotKey = None
         self._updateGaugesTask = None
 
-        def setFanSpeed(fan: Literal['GPU', 'CPU'], speed: int) -> None:
-            res = self._awcc.setFanSpeed(self._awcc.GPUFanIdx if fan == 'GPU' else self._awcc.CPUFanIdx, speed)
-            print(f'Set {fan} fan speed to {speed}: ' + ('ok' if res else 'fail'))
-
-        def updateFanSpeed():
-            if self._modeSwitch.getChecked() != ThermalMode.Custom.value:
-                return
-            setFanSpeed('GPU', self._thermalGPU.getSpeedSlider())
-            setFanSpeed('CPU', self._thermalCPU.getSpeedSlider())
-        self._thermalGPU.speedSliderChanged(updateFanSpeed)
-        self._thermalCPU.speedSliderChanged(updateFanSpeed)
+        self._thermalGPU.speedSliderChanged(self._updateFanSpeed)
+        self._thermalCPU.speedSliderChanged(self._updateFanSpeed)
 
         def onModeChange(val: str):
-            self._thermalGPU.setSpeedDisabled(val != ThermalMode.Custom.value)
-            self._thermalCPU.setSpeedDisabled(val != ThermalMode.Custom.value)
+            self._updateSpeedSlidersState()
             res = self._awcc.setMode(self._awcc.Mode[val])
             print(f'Set mode {val}: ' + ('ok' if res else 'fail'))
             if not res:
                 self._errorExit(f"Failed to set mode {val}", "Program is terminated")
-            updateFanSpeed()
+            self._updateFanSpeed()
+            if val == ThermalMode.Custom.value and self._autoFanCurveOn:
+                self._applyFanCurve(self._thermalGPU.getTemp(), self._thermalCPU.getTemp(), force=True)
+            elif val != ThermalMode.Custom.value:
+                self._autoFanSpeed = None
+                self._autoFanLabel.setText("")
             if val != ThermalMode.G_Mode.value:
                 self._failsafeTrippedPrevModeStr = None # In case the mode was switched manually
             updFailsafeIndicator()
@@ -358,6 +398,9 @@ class TCC_GUI(QtWidgets.QWidget):
                 self._toasterMessageCurrentMode(source='failsafe')
                 self._failsafeTrippedPrevModeStr = None
                 print('Fail-safe reset')
+
+            # Drive fans from the temperature curve (no-op unless Custom + auto curve)
+            self._applyFanCurve(gpuTemp, cpuTemp)
 
             # Update tray icon
             self.trayIcon = self.trayIcon.resizeForScreen() or self.trayIcon
@@ -433,6 +476,47 @@ class TCC_GUI(QtWidgets.QWidget):
             self._modeSwitch.setChecked(ThermalMode.G_Mode.value)
         self._toasterMessageCurrentMode()
 
+    def _setFanSpeed(self, fan: Literal['GPU', 'CPU'], speed: int) -> None:
+        res = self._awcc.setFanSpeed(self._awcc.GPUFanIdx if fan == 'GPU' else self._awcc.CPUFanIdx, speed)
+        print(f'Set {fan} fan speed to {speed}: ' + ('ok' if res else 'fail'))
+
+    def _updateSpeedSlidersState(self) -> None:
+        # Sliders only matter in Custom mode with the auto curve disabled
+        disabled = (self._modeSwitch.getChecked() != ThermalMode.Custom.value) or self._autoFanCurveOn
+        self._thermalGPU.setSpeedDisabled(disabled)
+        self._thermalCPU.setSpeedDisabled(disabled)
+
+    def _updateFanSpeed(self) -> None:
+        # Manual (slider) fan control
+        if self._autoFanCurveOn:
+            return
+        if self._modeSwitch.getChecked() != ThermalMode.Custom.value:
+            return
+        self._setFanSpeed('GPU', self._thermalGPU.getSpeedSlider())
+        self._setFanSpeed('CPU', self._thermalCPU.getSpeedSlider())
+
+    def _applyFanCurve(self, gpuTemp: Optional[int], cpuTemp: Optional[int], force: bool = False) -> None:
+        if not self._autoFanCurveOn:
+            return
+        if self._modeSwitch.getChecked() != ThermalMode.Custom.value:
+            return
+        temps = [t for t in (gpuTemp, cpuTemp) if t is not None and t > 0]
+        if not temps:
+            return
+        target = fanCurveSpeed(max(temps))
+        now = time.time()
+        if not force and self._autoFanSpeed is not None:
+            # Hysteresis: ignore small changes and rate-limit WMI writes
+            if abs(target - self._autoFanSpeed) < FAN_CURVE_MIN_SPEED_DELTA:
+                return
+            if now - self._autoFanLastUpdateTs < FAN_CURVE_UPDATE_INTERVAL_SEC:
+                return
+        self._autoFanSpeed = target
+        self._autoFanLastUpdateTs = now
+        self._autoFanLabel.setText(f"Auto: {target}%")
+        self._setFanSpeed('GPU', target)
+        self._setFanSpeed('CPU', target)
+
     def _toasterMessageCurrentMode(self, source: Optional[Literal['failsafe']] = None) -> None:
         sourceStr = f" [Fail-safe]" if source == 'failsafe' else ""
         self.toasterMessage(
@@ -457,7 +541,8 @@ class TCC_GUI(QtWidgets.QWidget):
             self._thermalGPU.getSpeedSlider(),
             self.FAILSAFE_CPU_TEMP,
             self.FAILSAFE_GPU_TEMP,
-            self._failsafeOn
+            self._failsafeOn,
+            self._autoFanCurveOn
         ]
         if curValues == self._prevSavedSettingsValues:
             return
@@ -469,22 +554,27 @@ class TCC_GUI(QtWidgets.QWidget):
         self.settings.setValue(SettingsKey.CPUThresholdTemp.value, self.FAILSAFE_CPU_TEMP)
         self.settings.setValue(SettingsKey.GPUThresholdTemp.value, self.FAILSAFE_GPU_TEMP)
         self.settings.setValue(SettingsKey.FailSafeIsOnFlag.value, self._failsafeOn)
+        self.settings.setValue(SettingsKey.AutoFanCurveFlag.value, self._autoFanCurveOn)
 
     def _loadAppSettings(self):
-        savedMode = self.settings.value(SettingsKey.Mode.value)
-        if savedMode not in [m.value for m in ThermalMode]:
-            savedMode = ThermalMode.Balanced.value
-        self._modeSwitch.setChecked(savedMode)
+        # Sliders must be restored before the mode, otherwise entering Custom
+        # mode briefly applies fan speed 0 until the slider debounce fires.
         savedSpeed = self.settings.value(SettingsKey.CPUFanSpeed.value)
         self._thermalCPU.setSpeedSlider(savedSpeed)
         savedSpeed = self.settings.value(SettingsKey.GPUFanSpeed.value)
         self._thermalGPU.setSpeedSlider(savedSpeed)
+        savedMode = self.settings.value(SettingsKey.Mode.value)
+        if savedMode not in [m.value for m in ThermalMode]:
+            savedMode = ThermalMode.Balanced.value
+        self._modeSwitch.setChecked(savedMode)
         savedTemp = self.settings.value(SettingsKey.CPUThresholdTemp.value) or 95
         self._limitTempCPU.setCurrentText(str(savedTemp))
         savedTemp = self.settings.value(SettingsKey.GPUThresholdTemp.value) or 85
         self._limitTempGPU.setCurrentText(str(savedTemp))
         savedFailsafe = self.settings.value(SettingsKey.FailSafeIsOnFlag.value) or 'true'
         self._failsafeCB.setChecked(str(savedFailsafe).lower() == 'true')
+        savedAutoCurve = self.settings.value(SettingsKey.AutoFanCurveFlag.value) or 'false'
+        self._autoFanCB.setChecked(str(savedAutoCurve).lower() == 'true')
 
     def clearAppSettings(self):
         (isYes, _) = confirm("Reset to Default", "Do you want to reset all settings to default?", ("Reset", "Cancel"))

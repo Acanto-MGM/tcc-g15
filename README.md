@@ -36,6 +36,7 @@ Please report if it worked / didn't work for you. Your feedback is highly apprec
 - ✔️ Switch thermal mode between G-mode, Balanced, and Custom
 - ✔️ Show GPU/CPU temperature and fan speed
 - ✔️ Semi-manual fan speed control
+- ✔️ Automatic temperature-based fan curve (Custom mode)
 - ✔️ Option to automatically enable G-mode when GPU/CPU temperature reaches critical
 - ✔️ Support for keyboard G-mode hotkey
 
@@ -119,6 +120,10 @@ Big thanks to the amazing people who have contributed to the project:
 - @Dtwpurple, @WinterholdPrime, @Dhia-zorai, @fraPCI for compatibility reports
 
 ## Changelog
+
+- 1.6.7
+  - Add automatic fan curve for Custom mode (35% at 50 °C up to 100% at 85 °C, with hysteresis)
+  - Load fan sliders before the thermal mode to avoid a brief 0% fan speed on startup
 
 - 1.6.6
   - Update Python runtime to 3.11.18 (bundled OpenSSL 3.6)
