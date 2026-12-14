@@ -81,10 +81,23 @@ I have somewhat documented my findings on the WMI [here](WMI-AWCC-doc.md).
 
 ## How to Run from the Source
 
+Using a virtual environment is recommended. The bundled runtime is **Python 3.11.18**.
+Official python.org installers for 3.11 stop at 3.11.9, so the newest 3.11.x
+(with a current OpenSSL) is installed through `uv`, which fetches
+python-build-standalone builds:
+
 ```
-python3 -m pip install -r ./requirements.txt
-python3 src\tcc-g15.py
+uv python install 3.11.18
+uv venv --python 3.11.18 --seed .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -U pip setuptools
+python -m pip install -r ./requirements.txt
+python src\tcc-g15.py
 ```
+
+If you already have a Python 3.11.9+ interpreter, a plain
+`py -3.11 -m venv .venv` also works, but avoid older 3.11.x builds: they ship
+an outdated OpenSSL.
 
 ## About the AWCC Telemetry
 
@@ -106,6 +119,13 @@ Big thanks to the amazing people who have contributed to the project:
 - @Dtwpurple, @WinterholdPrime, @Dhia-zorai, @fraPCI for compatibility reports
 
 ## Changelog
+
+- 1.6.6
+  - Update Python runtime to 3.11.18 (bundled OpenSSL 3.6)
+  - Update PySide6/Qt to 6.12.1 (security fixes)
+  - Executables now request administrator privileges on launch (UAC prompt)
+  - Elevate the Start Menu shortcut as well as the desktop shortcut
+  - Add `requirements-dev.txt` for release builds
 
 - 1.6.5
   - Update dependencies (dev)
