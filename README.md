@@ -121,6 +121,10 @@ Big thanks to the amazing people who have contributed to the project:
 
 ## Changelog
 
+- 1.6.8
+  - Read GPU temperature from NVIDIA NVML (same as nvidia-smi/HWiNFO), falling back to the Dell AWCC sensor when NVML is unavailable
+  - Fix GPU fail-safe threshold being checked against a board sensor instead of the GPU core on models like the G15 with GTX 1650
+
 - 1.6.7
   - Add automatic fan curve for Custom mode (35% at 50 °C up to 100% at 85 °C, with hysteresis)
   - Load fan sliders before the thermal mode to avoid a brief 0% fan speed on startup
